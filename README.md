@@ -33,7 +33,7 @@ normalize_deal() ─> enrich_deal() ─> store_deal() ─> score_deal()
 
 | Source | Kind | Notes |
 |---|---|---|
-| Slickdeals | RSS | **Front page** (all stores). The feed holds only its newest ~25 items and has no paging; every item is read (no per-feed cap) and is **always published**, whatever it scores. A "was" price is taken from the description only when it is explicitly labelled ("was $59.99", "on sale for $5.30 - 40% off", "$38.99 list price") and consistent with the title price |
+| Slickdeals | Playwright (RSS fallback) | **Front page** (all stores). The home page is read with a headless browser: every active deal with its upvotes and comments. The top `SLICKDEALS_MAX_DEALS` by upvotes (default 100) are kept and are **always published**, whatever they score. If that scrape fails or is blocked, the RSS feed (its newest ~25 items, no engagement data) is used instead; there a "was" price is taken from the description only when it is explicitly labelled ("was $59.99", "on sale for $5.30 - 40% off", "$38.99 list price") and consistent with the title price |
 | eDealInfo | RSS (cloudscraper) | Cloudflare bypass attempt via cloudscraper; Turnstile challenges still fail → `Cloudflare bypass failed` WARNING |
 | MusiciansFriend | Playwright + stealth | Stupid Deal of the Day; Akamai serves a ~20-byte bot stub — waits for deal selectors, WARNINGs `Akamai bypass failed` when blocked |
 | BensBargains | RSS | |
@@ -81,10 +81,11 @@ bot walls; the WARNINGs in the log are your diagnostic.
 - **Front-page exception:** Slickdeals front-page deals
   (`ALWAYS_PUBLISH_SOURCES`) are always published, whatever they score —
   so a front-page deal with a single price, or none at all, still appears.
-- **Page order:** front-page (Slickdeals) deals first (by discount, then
-  newest); then the other **discounted** deals, biggest discount first;
-  then the **single-price** deals, newest first. Single-price deals carry
-  no discount badge.
+- **Page order:** front-page (Slickdeals) deals first, **most upvoted
+  first** (ties: most comments, then biggest discount); then the other
+  **discounted** deals, biggest discount first; then the **single-price**
+  deals, newest first. Single-price deals carry no discount badge, and
+  every Slickdeals card shows its upvotes and comment count.
 - After scoring, cross-source duplicates collapse: normalized-title
   match >= 85 (rapidfuzz `token_set_ratio`) **and** prices within 5%
   keep one deal per cluster — preferring front-page (Slickdeals) rows so
@@ -184,6 +185,13 @@ python deal_finder.py
 #    shows no price, the deal keeps the prices its source stated)
 python deal_finder.py --dry-run --once --scrape
 ```
+
+**Slickdeals front page:** the home page is read with Playwright on every
+run (also without `--scrape`). It lists all of its active deals at once;
+the top `SLICKDEALS_MAX_DEALS` by upvotes are kept (default 100, about
+1.5 s each because the deal's thread page is read next). Expired deals are
+skipped. If the scrape fails or is blocked, the newest ~25 items of the
+RSS feed are used instead.
 
 **Note on `--scrape` and URL resolution:** deal-site links (Slickdeals
 feeds) are interstitial pages, so `enrich_deal()` resolves them first: a

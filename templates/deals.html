@@ -240,6 +240,16 @@
        without a price has the title as its only block — that one stays put
        at the top. */
     .body > :last-child:not(:first-child) { margin-top: auto; }
+    /* Price and engagement (upvotes, comments) sit together at the bottom. */
+    .price-foot {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .engage {
+      font-size: 0.78rem;
+      color: var(--muted);
+    }
     .empty {
       color: var(--muted);
       text-align: center;
@@ -329,14 +339,25 @@
       </div>
       <div class="body">
         <div class="title"><a href="{{ d.affiliate_url or d.url }}" target="_blank" rel="noopener">{{ d.title }}</a></div>
-        {# No price (a promo, cash-back or coupon post): no price block at all,
-           the card shows just the image and the title. #}
+        {# No price and no engagement (a promo, cash-back or coupon post): the
+           card shows just the image and the title. #}
+        {% if d.price is not none or d.upvotes > 0 or d.comments > 0 %}
+        <div class="price-foot">
         {% if d.price is not none %}
         <div class="prices">
           <span class="price">${{ '%.2f' | format(d.price) }}</span>
           {% if d.original_price and d.original_price > d.price %}
           <span class="original">${{ '%.2f' | format(d.original_price) }}</span>
           {% endif %}
+        </div>
+        {% endif %}
+        {% if d.upvotes > 0 or d.comments > 0 %}
+        <div class="engage">
+          {% if d.upvotes > 0 %}&#128077; {{ d.upvotes }}{% endif %}
+          {% if d.upvotes > 0 and d.comments > 0 %} &middot; {% endif %}
+          {% if d.comments > 0 %}&#128172; {{ d.comments }}{% endif %}
+        </div>
+        {% endif %}
         </div>
         {% endif %}
         {% if d.promo_code %}

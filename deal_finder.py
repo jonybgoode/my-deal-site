@@ -269,7 +269,7 @@ class SourceSpec:
     """One deal source: an RSS feed or a lightweight scrape."""
 
     name: str
-    kind: str   # "rss" | "html" | "json" | "playwright"
+    kind: str   # "rss" | "slickdeals" | "html" | "json" | "playwright"
     url: str
     # For kind="html": only anchors whose href matches this regex are kept.
     href_pattern: str = ""
@@ -285,10 +285,10 @@ class SourceSpec:
 # return nothing simply log a WARNING and the run continues.
 SOURCES: list[SourceSpec] = [
     # Frontpage = Slickdeals' editor-curated home page, EVERY deal (not only
-    # the Amazon ones). The feed publishes its newest ~25 items and ignores
-    # paging parameters (probed 2026-11); max_items=None so whatever it does
-    # offer is always taken in full.
-    SourceSpec("slickdeals", "rss",
+    # the Amazon ones). The home page is read with a browser (all active
+    # deals with their upvotes); the RSS feed, which only publishes the
+    # newest ~25 items, is the fallback when that scrape fails.
+    SourceSpec("slickdeals", "slickdeals",
                "https://slickdeals.net/newsearch.php?mode=frontpage&searcharea=deals&searchin=first&rss=1",
                max_items=None),
     SourceSpec("edealinfo", "rss", "https://www.edealinfo.com/rss/latest.xml",
@@ -334,6 +334,8 @@ class Deal:
     found_at: str = ""                    # ISO-8601 UTC
     score: float = 0.0                    # pipeline score (set before dedup)
     category: str = "Other"               # broad bucket from categorize_deal()
+    upvotes: int = 0                      # Slickdeals deal score (front-page scrape)
+    comments: int = 0                     # thread comments (front-page scrape)
 
 
 def now_iso() -> str:
@@ -1370,6 +1372,209 @@ async def _scrape_playwright_sources(
     return results
 
 
+# --- Slickdeals front page (HTML scrape) --------------------------------------
+# The RSS feed only publishes the newest ~25 front-page items and carries no
+# engagement data. The home page itself renders the whole active front page
+# (about 1,000 deals, probed 2026-11), so it is read with a real browser.
+SLICKDEALS_HOME = "https://slickdeals.net/"
+SLICKDEALS_CARD_SELECTOR = '[data-qa="deal-card-grid"]'
+SLICKDEALS_MAX_SCROLLS = int(os.getenv("SLICKDEALS_MAX_SCROLLS", "6"))
+# Every kept deal costs one request to its thread page during enrichment
+# (about 1.5 s), so only the most upvoted deals are taken. Raise it with
+# care: the scheduled job has to finish inside its time budget.
+SLICKDEALS_MAX_DEALS = int(os.getenv("SLICKDEALS_MAX_DEALS", "100"))
+
+# Runs inside the page and returns one record per deal card. Slickdeals marks
+# its elements with data-qa attributes, which are the most stable hooks.
+_SLICKDEALS_CARDS_JS = r"""
+() => {
+  const text = (card, name) => {
+    const el = card.querySelector('[data-qa="' + name + '"]');
+    return el ? el.textContent.replace(/\s+/g, ' ').trim() : "";
+  };
+  const cards = [];
+  for (const card of document.querySelectorAll('[data-qa="deal-card-grid"]')) {
+    const link = card.querySelector('[data-qa="deal-card-title"]');
+    if (!link) continue;
+    const href = link.getAttribute("href") || "";
+    const thread = href.match(/^\/f\/(\d+)/);
+    const source = (href.match(/[?&]src=([^&]+)/) || [])[1] || "";
+    const title = link.textContent.replace(/\s+/g, ' ').trim();
+    let sidebar = false;
+    let expired = /expired/i.test(card.getAttribute("class") || "");
+    for (let node = card.parentElement; node; node = node.parentElement) {
+      const cls = node.getAttribute("class") || "";
+      if (node.tagName === "ASIDE" || /sidebar/i.test(cls)) sidebar = true;
+      if (/expired/i.test(cls)) expired = true;
+    }
+    for (const badge of card.querySelectorAll('[data-qa="deal-card-badge"]')) {
+      if (/expired/i.test(badge.textContent || "")) expired = true;
+    }
+    const image = card.querySelector('img[data-qa="deal-card-image"]');
+    const imageUrl = image
+      ? (image.currentSrc || image.getAttribute("src") || image.getAttribute("data-src") || "")
+      : "";
+    cards.push({
+      thread_id: thread ? thread[1] : "",
+      title,
+      frontpage: source === "frontpage",
+      carousel: source === "jfy_carousel",
+      sidebar,
+      expired: expired || /^\[?expired\]?\s/i.test(title),
+      price_text: text(card, "deal-card-price"),
+      original_text: text(card, "deal-card-original-price"),
+      votes_text: text(card, "deal-card-vote-button"),
+      comments_text: text(card, "deal-card-comments-count"),
+      store: text(card, "deal-card-store"),
+      image_url: imageUrl,
+    });
+  }
+  return cards;
+}
+"""
+
+
+def _slickdeals_int(text) -> int:
+    """'623' -> 623; anything without digits (or absent) -> 0."""
+    digits = re.sub(r"[^\d-]", "", str(text or ""))
+    try:
+        return int(digits or 0)
+    except ValueError:
+        return 0
+
+
+def _slickdeals_raw_deals(cards: list[dict]) -> tuple[list[dict], int]:
+    """Turn raw front-page cards into raw deal dicts, most upvoted first."""
+    cards = [card for card in cards or [] if isinstance(card, dict)]
+    pool = [card for card in cards if card.get("frontpage")]
+    if not pool:  # layout changed: the main grid without carousel and sidebar
+        pool = [c for c in cards if not c.get("carousel") and not c.get("sidebar")]
+    expired = sum(1 for card in pool if card.get("expired"))
+    deals: list[dict] = []
+    seen: set[str] = set()
+    for card in pool:
+        thread_id = str(card.get("thread_id") or "")
+        title = str(card.get("title") or "").strip()
+        if card.get("expired") or not thread_id or not title or thread_id in seen:
+            continue
+        seen.add(thread_id)
+        price_text = str(card.get("price_text") or "").strip()
+        price, _ = extract_prices(price_text)
+        original, _ = extract_prices(str(card.get("original_text") or ""))
+        if price is None or original is None or original <= price:
+            original = None
+        image_url = str(card.get("image_url") or "").strip()
+        if not image_url.startswith("http") or is_placeholder_image(image_url):
+            image_url = None
+        deals.append(
+            {
+                # Same shape as the RSS titles, so "the price the title states"
+                # keeps working downstream.
+                "title": f"{title} {price_text}" if price_text else title,
+                "url": f"https://slickdeals.net/f/{thread_id}",
+                "merchant": str(card.get("store") or "").strip() or "slickdeals.net",
+                "price": price,
+                "original_price": original,
+                "promo_code": extract_promo_code(title),
+                "image_url": image_url,
+                "upvotes": max(0, _slickdeals_int(card.get("votes_text"))),
+                "comments": max(0, _slickdeals_int(card.get("comments_text"))),
+            }
+        )
+    deals.sort(key=lambda deal: (deal["upvotes"], deal["comments"]), reverse=True)
+    return deals, expired
+
+
+async def fetch_slickdeals_scraper() -> list[dict]:
+    """Read every deal card of the Slickdeals front page with a headless browser.
+
+    Returns the raw card records of _SLICKDEALS_CARDS_JS. Raises RuntimeError
+    when the page is blocked or renders no deal cards.
+    """
+    timeout_ms = SOURCE_TIMEOUT * 1000
+    async with async_playwright() as p:
+        browser = await p.chromium.launch(headless=True)
+        try:
+            page = await browser.new_page(
+                user_agent=AMAZON_UA,
+                viewport={"width": 1366, "height": 900},
+                locale="en-US",
+            )
+            if PLAYWRIGHT_STEALTH_AVAILABLE:
+                try:
+                    await Stealth().apply_stealth_async(page)
+                except Exception as exc:  # API drift across versions
+                    log.debug("playwright-stealth apply failed: %s", exc)
+            await page.add_init_script(STEALTH_JS)
+            response = await page.goto(
+                SLICKDEALS_HOME, wait_until="domcontentloaded", timeout=timeout_ms
+            )
+            status = response.status if response else 0
+            if status >= 400:
+                raise RuntimeError(f"HTTP {status} from {SLICKDEALS_HOME}")
+            try:
+                await page.wait_for_selector(
+                    SLICKDEALS_CARD_SELECTOR, state="attached", timeout=timeout_ms
+                )
+            except Exception as exc:
+                head = (
+                    (await page.title())
+                    + " "
+                    + (await page.evaluate(
+                        "document.body ? document.body.innerText.slice(0, 300) : ''"
+                    ))
+                ).lower()
+                if (
+                    "just a moment" in head
+                    or "challenge" in head
+                    or "attention required" in head
+                ):
+                    raise RuntimeError("blocked by a bot challenge") from exc
+                raise RuntimeError("no deal cards rendered on the front page") from exc
+            cards = await page.evaluate(_SLICKDEALS_CARDS_JS)
+            # Lazy loading: scroll until the card count stops growing (the
+            # whole grid is currently rendered at load, so this ends at once).
+            stalled = 0
+            for _ in range(SLICKDEALS_MAX_SCROLLS):
+                before = len(cards)
+                await page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
+                await asyncio.sleep(1.5)
+                cards = await page.evaluate(_SLICKDEALS_CARDS_JS)
+                stalled = stalled + 1 if len(cards) == before else 0
+                if stalled >= 2:
+                    break
+            return cards
+        finally:
+            await browser.close()
+
+
+def fetch_slickdeals_frontpage(fallback_rss_url: str) -> list[dict]:
+    """Slickdeals front page: HTML scrape, RSS feed as the fallback."""
+    reason = "Playwright is not installed"
+    if PLAYWRIGHT_AVAILABLE:
+        try:
+            deals, expired = _slickdeals_raw_deals(
+                asyncio.run(fetch_slickdeals_scraper())
+            )
+            if deals:
+                kept = deals[:SLICKDEALS_MAX_DEALS]
+                log.info(
+                    "Slickdeals front page: scraped %d active deals from the HTML "
+                    "page (%d expired skipped); keeping the top %d by upvotes "
+                    "(lowest kept: %d upvotes)",
+                    len(deals), expired, len(kept), kept[-1]["upvotes"],
+                )
+                return kept
+            reason = "the page showed no active deals"
+        except Exception as exc:
+            reason = str(exc)
+    log.warning(
+        "Slickdeals front-page scraper failed (%s) — falling back to the RSS feed",
+        reason,
+    )
+    return fetch_rss_source("slickdeals", fallback_rss_url, max_items=None)
+
+
 def fetch_all_sources() -> list[tuple[dict, str]]:
     """
     Fan out to the full 14-source registry (+ any extra RSS_FEEDS URLs not
@@ -1406,6 +1611,8 @@ def fetch_all_sources() -> list[tuple[dict, str]]:
                 items = scrape_json_source(spec)
             elif spec.kind == "playwright":
                 items = pw_raw.get(spec.name, [])
+            elif spec.kind == "slickdeals":
+                items = fetch_slickdeals_frontpage(spec.url)
         except Exception as exc:
             log.warning(
                 "Source %s (%s) failed: %s — continuing", spec.name,
@@ -1828,6 +2035,8 @@ def normalize_deal(raw: dict, source: str) -> Optional[Deal]:
         source=source,
         found_at=now_iso(),
         category=categorize_deal(title),
+        upvotes=_slickdeals_int(raw.get("upvotes")),
+        comments=_slickdeals_int(raw.get("comments")),
     )
 
 
@@ -2306,6 +2515,8 @@ def deduplicate_deals(deals: list[Deal]) -> list[Deal]:
     Collapse cross-source duplicates: normalized-title token_set_ratio >= 85
     AND prices within 5% -> keep ONE per cluster. Ranked first by "comes from
     an always-published source" (front page: curated, always shown first), then by "has an
+    upvotes (the page lists front-page deals by engagement, so of two
+    front-page threads for one product the most upvoted is kept), then by "has an
     Amazon link" (a canonical product page that carries the affiliate
     tag), then by pipeline score.
 
@@ -2328,6 +2539,7 @@ def deduplicate_deals(deals: list[Deal]) -> list[Deal]:
         deals,
         key=lambda d: (
             _is_trusted_deal(d),
+            d.upvotes,
             _is_amazon_deal(d),
             d.score,
             d.discount_percent or 0,
@@ -2354,6 +2566,15 @@ def deduplicate_deals(deals: list[Deal]) -> list[Deal]:
             kept.append(cand)
         else:
             removed += 1
+            if dup_of.promo_code is None and cand.promo_code:
+                # The dropped copy carries a promo code the kept card lacks
+                # (a coupon post merged into the front-page thread of the same
+                # product): keep the code, or it would vanish from the site.
+                dup_of.promo_code = cand.promo_code
+                log.info(
+                    "Dedup: promo code %s carried over to %r [%s]",
+                    cand.promo_code, dup_of.title[:50], dup_of.source,
+                )
             log.info(
                 "Dedup: dropped %r [%s] -%s%% (duplicate of %r [%s] -%s%%)",
                 cand.title[:50], cand.source, cand.discount_percent,
@@ -2412,6 +2633,8 @@ def render_html(
                 "category": deal.category,
                 "source": deal.source,
                 "found_at": deal.found_at,
+                "upvotes": deal.upvotes,
+                "comments": deal.comments,
             }
         )
 
@@ -2434,13 +2657,25 @@ def render_html(
             found = found.replace(tzinfo=timezone.utc)
         return found.timestamp()
 
-    rows.sort(
-        key=lambda r: (
-            _page_group(r),
-            -(r["discount_percent"] or 0),
-            -_found_timestamp(r["found_at"]),
+    def _sort_key(row: dict) -> tuple:
+        group = _page_group(row)
+        if group == 0:
+            # Front page: the community's verdict first — most upvoted, then
+            # most discussed. Cards from the RSS fallback carry 0 / 0.
+            return (
+                group,
+                -row["upvotes"],
+                -row["comments"],
+                -(row["discount_percent"] or 0),
+                -_found_timestamp(row["found_at"]),
+            )
+        return (
+            group,
+            -(row["discount_percent"] or 0),
+            -_found_timestamp(row["found_at"]),
         )
-    )
+
+    rows.sort(key=_sort_key)
 
     env = Environment(
         loader=FileSystemLoader("templates"),
