@@ -345,9 +345,10 @@
         <div class="price-foot">
         {% if d.price is not none %}
         <div class="prices">
-          <span class="price">${{ '%.2f' | format(d.price) }}</span>
+          {# A monthly rate is shown as written ("$5/mo"), never as a flat "$5.00". #}
+          <span class="price">{% if d.price_label %}{{ d.price_label }}{% else %}${{ '%.2f' | format(d.price) }}{% endif %}</span>
           {% if d.original_price and d.original_price > d.price %}
-          <span class="original">${{ '%.2f' | format(d.original_price) }}</span>
+          <span class="original">{% if d.price_label %}${{ '%.2f' | format(d.original_price) }}/mo{% else %}${{ '%.2f' | format(d.original_price) }}{% endif %}</span>
           {% endif %}
         </div>
         {% endif %}

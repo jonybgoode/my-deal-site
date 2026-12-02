@@ -336,6 +336,9 @@ class Deal:
     category: str = "Other"               # broad bucket from categorize_deal()
     upvotes: int = 0                      # Slickdeals deal score (front-page scrape)
     comments: int = 0                     # thread comments (front-page scrape)
+    # Shown instead of the numeric price when the price is a rate: "$5/mo",
+    # not a flat "$5.00". `price` keeps the monthly amount as a number.
+    price_label: Optional[str] = None
 
 
 def now_iso() -> str:
@@ -1382,7 +1385,7 @@ SLICKDEALS_MAX_SCROLLS = int(os.getenv("SLICKDEALS_MAX_SCROLLS", "6"))
 # Every kept deal costs one request to its thread page during enrichment
 # (about 1.5 s), so only the most upvoted deals are taken. Raise it with
 # care: the scheduled job has to finish inside its time budget.
-SLICKDEALS_MAX_DEALS = int(os.getenv("SLICKDEALS_MAX_DEALS", "100"))
+SLICKDEALS_MAX_DEALS = int(os.getenv("SLICKDEALS_MAX_DEALS", "150"))
 
 # Runs inside the page and returns one record per deal card. Slickdeals marks
 # its elements with data-qa attributes, which are the most stable hooks.
@@ -1407,8 +1410,11 @@ _SLICKDEALS_CARDS_JS = r"""
       if (node.tagName === "ASIDE" || /sidebar/i.test(cls)) sidebar = true;
       if (/expired/i.test(cls)) expired = true;
     }
+    const badges = [];
     for (const badge of card.querySelectorAll('[data-qa="deal-card-badge"]')) {
-      if (/expired/i.test(badge.textContent || "")) expired = true;
+      const label = (badge.textContent || "").replace(/\s+/g, " ").trim().toLowerCase();
+      badges.push(label);
+      if (/expired/i.test(label)) expired = true;
     }
     const image = card.querySelector('img[data-qa="deal-card-image"]');
     const imageUrl = image
@@ -1421,6 +1427,7 @@ _SLICKDEALS_CARDS_JS = r"""
       carousel: source === "jfy_carousel",
       sidebar,
       expired: expired || /^\[?expired\]?\s/i.test(title),
+      badges,
       price_text: text(card, "deal-card-price"),
       original_text: text(card, "deal-card-original-price"),
       votes_text: text(card, "deal-card-vote-button"),
@@ -1434,6 +1441,48 @@ _SLICKDEALS_CARDS_JS = r"""
 """
 
 
+# Cards Slickdeals labels "Personalized" (picked by its algorithm) or "Promoted"
+# (paid): not earned by community votes, so they are left out.
+SLICKDEALS_SPONSORED_BADGES = ("personalized", "promoted")
+
+
+def _is_sponsored_card(card: dict) -> bool:
+    return any(
+        word in str(badge).lower()
+        for badge in (card.get("badges") or [])
+        for word in SLICKDEALS_SPONSORED_BADGES
+    )
+
+
+# A rate rather than a flat price: "$5/Month", "$15/mo", "$9.99 per month".
+MONTHLY_PRICE_RE = re.compile(
+    r"[$£€]\s?[\d,]+(?:\.\d+)?\s*(?:/\s*mo(?:nth)?(?:ly)?s?\b|per\s+month\b)",
+    re.IGNORECASE,
+)
+MONTHLY_WORD_RE = re.compile(r"month", re.IGNORECASE)
+
+
+def _is_monthly(text) -> bool:
+    """"$5/Month" or "3 Months for $15": the card talks about a monthly rate."""
+    text = str(text or "")
+    return bool(MONTHLY_PRICE_RE.search(text) or MONTHLY_WORD_RE.search(text))
+
+
+def monthly_price_label(text, strict: bool = False) -> Optional[str]:
+    """What the card shows instead of a flat price: "$5/Month" -> "$5/mo",
+    "$99.99/Month for 99-Months" -> "$99.99/mo". A month-based price with no
+    single rate ("3 Months for $15") is shown as written, or skipped when
+    `strict` (the text is a whole title). None for an ordinary price."""
+    text = str(text or "").strip()
+    if not _is_monthly(text):
+        return None
+    match = MONTHLY_PRICE_RE.search(text)
+    if not match:
+        return None if strict else text
+    amount = re.sub(r"[^\d.,]", "", match.group(0)).rstrip(".,")
+    return f"${amount}/mo"
+
+
 def _slickdeals_int(text) -> int:
     """'623' -> 623; anything without digits (or absent) -> 0."""
     digits = re.sub(r"[^\d-]", "", str(text or ""))
@@ -1443,25 +1492,37 @@ def _slickdeals_int(text) -> int:
         return 0
 
 
-def _slickdeals_raw_deals(cards: list[dict]) -> tuple[list[dict], int]:
+def _slickdeals_raw_deals(cards: list[dict]) -> tuple[list[dict], int, int]:
     """Turn raw front-page cards into raw deal dicts, most upvoted first."""
     cards = [card for card in cards or [] if isinstance(card, dict)]
     pool = [card for card in cards if card.get("frontpage")]
     if not pool:  # layout changed: the main grid without carousel and sidebar
         pool = [c for c in cards if not c.get("carousel") and not c.get("sidebar")]
     expired = sum(1 for card in pool if card.get("expired"))
+    sponsored = sum(1 for card in pool if _is_sponsored_card(card))
     deals: list[dict] = []
     seen: set[str] = set()
     for card in pool:
         thread_id = str(card.get("thread_id") or "")
         title = str(card.get("title") or "").strip()
-        if card.get("expired") or not thread_id or not title or thread_id in seen:
+        if (
+            card.get("expired")
+            or _is_sponsored_card(card)
+            or not thread_id
+            or not title
+            or thread_id in seen
+        ):
             continue
         seen.add(thread_id)
         price_text = str(card.get("price_text") or "").strip()
         price, _ = extract_prices(price_text)
-        original, _ = extract_prices(str(card.get("original_text") or ""))
+        original_text = str(card.get("original_text") or "").strip()
+        original, _ = extract_prices(original_text)
         if price is None or original is None or original <= price:
+            original = None
+        # A monthly rate only compares with a monthly list price: "$5/Month"
+        # against a flat "$25" is not an 80% discount.
+        if _is_monthly(price_text) != _is_monthly(original_text):
             original = None
         image_url = str(card.get("image_url") or "").strip()
         if not image_url.startswith("http") or is_placeholder_image(image_url):
@@ -1474,6 +1535,7 @@ def _slickdeals_raw_deals(cards: list[dict]) -> tuple[list[dict], int]:
                 "url": f"https://slickdeals.net/f/{thread_id}",
                 "merchant": str(card.get("store") or "").strip() or "slickdeals.net",
                 "price": price,
+                "price_label": monthly_price_label(price_text),
                 "original_price": original,
                 "promo_code": extract_promo_code(title),
                 "image_url": image_url,
@@ -1482,7 +1544,7 @@ def _slickdeals_raw_deals(cards: list[dict]) -> tuple[list[dict], int]:
             }
         )
     deals.sort(key=lambda deal: (deal["upvotes"], deal["comments"]), reverse=True)
-    return deals, expired
+    return deals, expired, sponsored
 
 
 async def fetch_slickdeals_scraper() -> list[dict]:
@@ -1553,16 +1615,16 @@ def fetch_slickdeals_frontpage(fallback_rss_url: str) -> list[dict]:
     reason = "Playwright is not installed"
     if PLAYWRIGHT_AVAILABLE:
         try:
-            deals, expired = _slickdeals_raw_deals(
+            deals, expired, sponsored = _slickdeals_raw_deals(
                 asyncio.run(fetch_slickdeals_scraper())
             )
             if deals:
                 kept = deals[:SLICKDEALS_MAX_DEALS]
                 log.info(
-                    "Slickdeals front page: scraped %d active deals from the HTML "
-                    "page (%d expired skipped); keeping the top %d by upvotes "
-                    "(lowest kept: %d upvotes)",
-                    len(deals), expired, len(kept), kept[-1]["upvotes"],
+                    "Slickdeals front page: %d active organic deals read from the "
+                    "HTML page (%d expired, %d Personalized/Promoted skipped); "
+                    "keeping the top %d by upvotes (lowest kept: %d upvotes)",
+                    len(deals), expired, sponsored, len(kept), kept[-1]["upvotes"],
                 )
                 return kept
             reason = "the page showed no active deals"
@@ -2003,6 +2065,11 @@ def normalize_deal(raw: dict, source: str) -> Optional[Deal]:
     price = to_float(raw.get("price"))
     original = to_float(raw.get("original_price"))
     original = original if (original and price and original > price) else None
+    price_label = raw.get("price_label") or monthly_price_label(title, strict=True)
+    # A monthly rate is only a discount against a monthly list price. Scraped
+    # cards were checked on their own price texts; a title has to state both.
+    if price_label and not raw.get("price_label") and len(MONTHLY_PRICE_RE.findall(title)) < 2:
+        original = None
 
     discount = 0.0
     if price is not None and original:
@@ -2037,6 +2104,7 @@ def normalize_deal(raw: dict, source: str) -> Optional[Deal]:
         category=categorize_deal(title),
         upvotes=_slickdeals_int(raw.get("upvotes")),
         comments=_slickdeals_int(raw.get("comments")),
+        price_label=price_label,
     )
 
 
@@ -2140,6 +2208,9 @@ def _apply_scraped_prices(deal: Deal, data: dict, feed_original: Optional[float]
     about this deal ("15-lb $15.95" beside the 25-lb pair's list price).
     """
     list_price = data.get("original_price")
+    if deal.price_label:
+        # A rate ("$5/Month"): Amazon's one-off prices do not describe it.
+        return
     if _is_trusted_deal(deal) and deal.price is not None:
         if list_price and _title_states_price(data.get("price"), deal.title):
             deal.original_price = list_price
@@ -2635,6 +2706,7 @@ def render_html(
                 "found_at": deal.found_at,
                 "upvotes": deal.upvotes,
                 "comments": deal.comments,
+                "price_label": deal.price_label,
             }
         )
 
