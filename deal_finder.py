@@ -1385,7 +1385,7 @@ SLICKDEALS_MAX_SCROLLS = int(os.getenv("SLICKDEALS_MAX_SCROLLS", "6"))
 # Every kept deal costs one request to its thread page during enrichment
 # (about 1.5 s), so only the most upvoted deals are taken. Raise it with
 # care: the scheduled job has to finish inside its time budget.
-SLICKDEALS_MAX_DEALS = int(os.getenv("SLICKDEALS_MAX_DEALS", "150"))
+SLICKDEALS_MAX_DEALS = int(os.getenv("SLICKDEALS_MAX_DEALS", "500"))
 
 # Runs inside the page and returns one record per deal card. Slickdeals marks
 # its elements with data-qa attributes, which are the most stable hooks.
@@ -2227,6 +2227,25 @@ def _apply_scraped_prices(deal: Deal, data: dict, feed_original: Optional[float]
     deal.original_price = list_price or feed_original
 
 
+def _skip_thread_fetch(deal: Deal) -> bool:
+    """Whether a deal's landing page has nothing left to offer.
+
+    Slickdeals front-page deals arrive with the image of their grid card,
+    so their thread page is fetched only when the card's store is Amazon:
+    that thread leads to an Amazon product, and the fetch turns the link
+    into the tagged affiliate link (and gives the price scraper its hop).
+    For any other store the page could only add an og:image the deal
+    already has, so the fetch (about 1.5 s) is skipped. A deal whose store
+    is unknown is still fetched: its thread may lead to Amazon.
+    """
+    return (
+        deal.source in ALWAYS_PUBLISH_SOURCES
+        and bool(deal.image_url)
+        and bool(deal.merchant)
+        and not re.search(r"amazon", deal.merchant, re.IGNORECASE)
+    )
+
+
 def enrich_deal(deal: Deal, scrape: bool = False) -> Deal:
     """
     Enrich a deal with canonical image, URL, and price data. Called right
@@ -2273,7 +2292,7 @@ def enrich_deal(deal: Deal, scrape: bool = False) -> Deal:
     landing_html: Optional[str] = None
     if deal.url.startswith("http") and (
         not deal.image_url or not is_direct_amazon(deal.url)
-    ):
+    ) and not _skip_thread_fetch(deal):
         landing_html = fetch_landing_page(deal.url)
         time.sleep(0.1)  # be polite to the deal site
     if landing_html:
@@ -2858,6 +2877,18 @@ def run_pipeline(dry_run: bool = False, scrape: bool = False) -> Optional[Path]:
         deal = enrich_deal(deal, scrape=scrape)
         deals.append(deal)
     log.info("Normalized + enriched %d deals from %d raw items", len(deals), len(raw_items))
+    _front_page_deals = [
+        d for d in deals if d.source in ALWAYS_PUBLISH_SOURCES
+    ]
+    if _front_page_deals:
+        log.info(
+            "Slickdeals: %d deals use their grid image without a thread "
+            "fetch (non-Amazon store); %d Amazon deals had their thread "
+            "fetched for the affiliate link",
+            sum(1 for d in _front_page_deals if _skip_thread_fetch(d)),
+            sum(1 for d in _front_page_deals if not _skip_thread_fetch(d)),
+        )
+
     if scrape:
         log.info(
             "Amazon scraper: %d ok, %d failed (kept source prices), budget %d/%d",

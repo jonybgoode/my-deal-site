@@ -33,7 +33,7 @@ normalize_deal() ─> enrich_deal() ─> store_deal() ─> score_deal()
 
 | Source | Kind | Notes |
 |---|---|---|
-| Slickdeals | Playwright (RSS fallback) | **Front page** (all stores). The home page is read with a headless browser: every active deal with its upvotes and comments. Cards badged *Personalized* or *Promoted* are skipped; the top `SLICKDEALS_MAX_DEALS` by upvotes (default 150) are kept and are **always published**, whatever they score. A monthly rate is shown as written ("$5/mo") and gets no discount unless the list price is monthly too. If that scrape fails or is blocked, the RSS feed (its newest ~25 items, no engagement data) is used instead; there a "was" price is taken from the description only when it is explicitly labelled ("was $59.99", "on sale for $5.30 - 40% off", "$38.99 list price") and consistent with the title price |
+| Slickdeals | Playwright (RSS fallback) | **Front page** (all stores). The home page is read with a headless browser: every active deal with its upvotes and comments. Cards badged *Personalized* or *Promoted* are skipped; the top `SLICKDEALS_MAX_DEALS` by upvotes (default 500) are kept and are **always published**, whatever they score. A monthly rate is shown as written ("$5/mo") and gets no discount unless the list price is monthly too. If that scrape fails or is blocked, the RSS feed (its newest ~25 items, no engagement data) is used instead; there a "was" price is taken from the description only when it is explicitly labelled ("was $59.99", "on sale for $5.30 - 40% off", "$38.99 list price") and consistent with the title price |
 | eDealInfo | RSS (cloudscraper) | Cloudflare bypass attempt via cloudscraper; Turnstile challenges still fail → `Cloudflare bypass failed` WARNING |
 | MusiciansFriend | Playwright + stealth | Stupid Deal of the Day; Akamai serves a ~20-byte bot stub — waits for deal selectors, WARNINGs `Akamai bypass failed` when blocked |
 | BensBargains | RSS | |
@@ -189,8 +189,9 @@ python deal_finder.py --dry-run --once --scrape
 **Slickdeals front page:** the home page is read with Playwright on every
 run (also without `--scrape`). It lists all of its active deals at once.
 Cards badged *Personalized* or *Promoted* are skipped, as are expired
-deals; the top `SLICKDEALS_MAX_DEALS` by upvotes are kept (default 150,
-about 1.5 s each because the deal's thread page is read next). If the
+deals; the top `SLICKDEALS_MAX_DEALS` by upvotes are kept (default 500; a deal's thread page is
+read only when the card's store is Amazon, about 1.5 s each, the others
+use the grid card's image). If the
 scrape fails or is blocked, the newest ~25 items of the RSS feed are used
 instead.
 
